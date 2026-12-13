@@ -6,6 +6,8 @@ import posixpath
 import socket
 import time
 import base64
+import csv
+from datetime import datetime
 
 # encryption using RSA
 from cryptography.hazmat.primitives import hashes, serialization
@@ -44,13 +46,42 @@ UPLOAD_CHUNK = 40000
 MB = 1_048_576
 
 ERRORS = {
-    400: "request rejected",
+    400: "request rejected (invalid request, or the folder is not empty)",
     401: "wrong username or password",
     404: "not found in server",
     408: "the server timed out",
     422: "the file has errors",
     500: "server error",
 }
+
+# ---- statistics: every command is saved to results/client_stats.csv ----
+RESULTS_DIR = "results"
+STATS_FILE = os.path.join(RESULTS_DIR, "client_stats.csv")
+STATS_FIELDS = ["timestamp", "user", "operation", "target", "size_bytes",
+                "duration_s", "mb_per_s", "response_time_s", "status"]
+current_user = "?"
+
+# saves one row: what was done, how long the server took to answer
+# (response time) and, for transfers, the size, time and speed
+def log_stat(operation, target, status, response_time, size="", duration=""):
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    is_new = not os.path.exists(STATS_FILE)
+    speed = round(size / MB / duration, 3) if size != "" and duration else ""
+    with open(STATS_FILE, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=STATS_FIELDS)
+        if is_new:
+            writer.writeheader()
+        writer.writerow({
+            "timestamp": datetime.now().isoformat(timespec="milliseconds"),
+            "user": current_user,
+            "operation": operation,
+            "target": target,
+            "size_bytes": size,
+            "duration_s": round(duration, 4) if duration != "" else "",
+            "mb_per_s": speed,
+            "response_time_s": round(response_time, 5),
+            "status": status,
+        })
 
 # looks up error codes
 def print_error(code):
@@ -83,6 +114,7 @@ def recv_line(sock):
 
 # allows you to enter IP and port, then connect to it
 def do_connect(args):
+    global current_user
     # takes the 2 arguments after connect
     if len(args) != 2 or not args[1].isdigit():
         print("Usage: connect <ip> <port>")
@@ -96,11 +128,16 @@ def do_connect(args):
     try:
         #opens the TCP connection
         sock = socket.create_connection((ip, port), timeout=5)
+        t0 = time.perf_counter()
         sock.sendall(json.dumps({"username": username, "password": encrypt(password)}).encode())
         code = recv_code(sock)
+        login_time = time.perf_counter() - t0
     except OSError as e:
         print(f"Could not connect: {e}")
         return None
+    if code == 200:
+        current_user = username
+    log_stat("connect", f"{ip}:{port}", code, login_time)
     # if something other 200 is sent, login failed
     if code != 200:
         print_error(code)
@@ -115,9 +152,11 @@ def do_connect(args):
 def do_dir(sock, args):
     directory = args[0] if args else "/"
     # sends the request
+    t0 = time.perf_counter()
     send_request(sock, {"cmd": "dir", "dir": directory})
     #check for 200
     code = recv_code(sock)
+    log_stat("dir", directory, code, time.perf_counter() - t0)
     if code != 200:
         print_error(code)
         return
@@ -136,8 +175,10 @@ def do_delete(sock, args):
     if len(args) != 1:
         print("Usage: delete <remote_file>")
         return
+    t0 = time.perf_counter()
     send_request(sock, {"cmd": "delete", "file_path": args[0]})
     code = recv_code(sock)
+    log_stat("delete", args[0], code, time.perf_counter() - t0)
     if code != 200:
         print_error(code)
         return
@@ -152,9 +193,11 @@ def do_subfolder(sock, args):
     
 
     parent, name = posixpath.split(path.strip("/"))
+    t0 = time.perf_counter()
     send_request(sock, {"cmd": "subfolder", "action": action,
                         "subfolder_name": name, "dir": "/" + parent})
     code = recv_code(sock)
+    log_stat("subfolder", f"{action} {path}", code, time.perf_counter() - t0)
     if code != 200:
         print_error(code)
         return
@@ -174,9 +217,11 @@ def do_upload(sock, args):
     size = os.path.getsize(local_path)
 
     # informs the server what is being sent
+    t0 = time.perf_counter()
     send_request(sock, {"cmd": "upload", "file_name": name,
                         "file_size_bytes": size, "dir": remote_dir})
     code = recv_code(sock)
+    response_time = time.perf_counter() - t0
 
     # user decides when to overwrite when code 300 is sent
     if code == 300:
@@ -186,11 +231,13 @@ def do_upload(sock, args):
         code = recv_code(sock)
         if code == 204:
             print("Upload cancelled.")
+            log_stat("upload", name, code, response_time)
             return
 
     # code 100 means server is ready to go
     if code != 100:
         print_error(code)
+        log_stat("upload", name, code, response_time)
         return
 
     # send file in chunks, and create hash as we go
@@ -214,7 +261,9 @@ def do_upload(sock, args):
     seconds = time.perf_counter() - start
     if code != 201:
         print_error(code)
+        log_stat("upload", name, code, response_time)
         return
+    log_stat("upload", name, code, response_time, size, seconds)
     print(f"Uploaded {name}: {size / MB:.1f} MB in {seconds:.2f} s "
           f"({size / MB / seconds:.1f} MB/s)")
 
@@ -227,10 +276,13 @@ def do_download(sock, args):
     name = posixpath.basename(remote_path)
 
     # request the file
+    t0 = time.perf_counter()
     send_request(sock, {"cmd": "download", "file_path": remote_path})
     code = recv_code(sock)
+    response_time = time.perf_counter() - t0
     if code != 200:
         print_error(code)
+        log_stat("download", name, code, response_time)
         return
 
     # the size
@@ -269,10 +321,12 @@ def do_download(sock, args):
     server_hash = recv_exact(sock, 64).decode()
     if server_hash != sha.hexdigest():
         sock.sendall(b"422")      
+        log_stat("download", name, 422, response_time)
         os.remove(local_path)
         print("Download failed: the file was damaged on the way and was not kept.")
         return
     sock.sendall(b"200")
+    log_stat("download", name, 200, response_time, size, seconds)
 
     print(f"Downloaded {name} to {local_path}: {size / MB:.1f} MB in {seconds:.2f} s "
           f"({size / MB / seconds:.1f} MB/s)")
