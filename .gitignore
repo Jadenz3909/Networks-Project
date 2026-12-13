@@ -4,3 +4,8 @@
 __pycache__
 server/src/storage
 private_key.pem
+# test data and run output (do not commit the big files)
+test_files/
+client/downloads/
+client*/downloads/
+
