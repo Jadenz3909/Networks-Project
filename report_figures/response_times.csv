@@ -1,0 +1,6 @@
+operation,commands,avg_response_ms,max_response_ms
+delete,1,112.47,112.47
+dir,1,2.67,2.67
+download,6,0.625,1.08
+subfolder,2,0.55,0.76
+upload,7,1.244,2.48

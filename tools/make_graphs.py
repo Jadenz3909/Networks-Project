@@ -36,7 +36,8 @@ def load_server() -> pd.DataFrame:
 
 
 def transfers_with_concurrency(df: pd.DataFrame) -> pd.DataFrame:
-    t = df[df["operation"].isin(["upload", "download"]) & df["status"].isin([200, 201])].copy()
+    ok = df["status"].astype(str).isin(["200", "201"])
+    t = df[df["operation"].isin(["upload", "download"]) & ok].copy()
     t["end"] = t["timestamp"]
     t["start"] = t["end"] - pd.to_timedelta(t["duration_s"], unit="s")
     clients = []
@@ -71,7 +72,7 @@ def bar_by_size(t: pd.DataFrame, value: str, ylabel: str, title: str, fname: str
 
 
 def concurrency_chart(t: pd.DataFrame) -> None:
-    if t["clients"].max() < 2:
+    if t.empty or t["clients"].max() < 2:
         print("skipped fig3: no two-client (simultaneous) transfers found")
         return
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True)
